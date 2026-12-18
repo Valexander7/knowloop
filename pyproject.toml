@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "knowloop"
+version = "0.1.0"
+description = "Self-improving plain-Markdown memory and repeat-detection loop for AI coding agents."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [
+  {name = "Valexander7"}
+]
+keywords = ["ai", "agents", "cli", "markdown", "memory", "claude-code", "codex", "cursor"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.scripts]
+knowloop = "knowloop.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Valexander7/knowloop"
+Repository = "https://github.com/Valexander7/knowloop"
+
+[tool.setuptools.packages.find]
+where = ["src"]
