@@ -1,0 +1,35 @@
+name: Publish Knowloop 0.2.0 to PyPI
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'Valexander7/knowloop' && github.ref == 'refs/heads/main' && github.actor == 'Valexander7'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/knowloop/0.2.0/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Fetch the two reviewed release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          cd dist
+          gh release download v0.2.0 --repo Valexander7/knowloop \
+            --pattern 'knowloop-0.2.0-py3-none-any.whl' \
+            --pattern 'knowloop-0.2.0.tar.gz'
+          cat > ../checksums.txt <<'CHECKSUMS'
+          32bed701ff1f7e64fd81ca0bae2d143a70063a32e5643d0eb8ae2cb6ab055a97  knowloop-0.2.0-py3-none-any.whl
+          bea923de8b5fcc91940a211743261d4cdb510dc0b850a00dd4f9773444d31db7  knowloop-0.2.0.tar.gz
+          CHECKSUMS
+          sha256sum -c ../checksums.txt
+      - name: Publish with PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
