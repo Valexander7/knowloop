@@ -15,7 +15,7 @@ Works with any agent that can run shell commands, or directly in your terminal. 
 With [uv](https://docs.astral.sh/uv/) installed, run this one command on macOS, Linux, or Windows.
 
 ```sh
-uvx --from https://github.com/Valexander7/knowloop/releases/download/v0.2.0/knowloop-0.2.0-py3-none-any.whl knowloop demo
+uvx knowloop demo
 ```
 
 The demo runs the real commands in a temporary folder and removes it afterward. Here's the short version.
@@ -32,16 +32,16 @@ Knowloop only sees what you or your agent record. It doesn't watch sessions, run
 
 ## Install
 
-Choose one command. The GitHub release includes the wheel, source archive, and checksums.
+Choose one command to install from [PyPI](https://pypi.org/project/knowloop/). The [GitHub release](https://github.com/Valexander7/knowloop/releases/latest) includes the wheel, source archive, and checksums.
 
 ```sh
-uv tool install https://github.com/Valexander7/knowloop/releases/download/v0.2.0/knowloop-0.2.0-py3-none-any.whl
+uv tool install knowloop
 ```
 
 Or with [pipx](https://pipx.pypa.io/)
 
 ```sh
-pipx install https://github.com/Valexander7/knowloop/releases/download/v0.2.0/knowloop-0.2.0-py3-none-any.whl
+pipx install knowloop
 ```
 
 You can also run `python -m pip install .` inside a virtual environment from a source checkout.
