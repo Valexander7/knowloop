@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "knowloop"
-version = "0.1.0"
-description = "Self-improving plain-Markdown memory and repeat-detection loop for AI coding agents."
+version = "0.2.0"
+description = "Local Markdown memory for AI agents. Spot repeated corrections and review rules."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -24,6 +24,8 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 
@@ -33,6 +35,9 @@ knowloop = "knowloop.cli:main"
 [project.urls]
 Homepage = "https://github.com/Valexander7/knowloop"
 Repository = "https://github.com/Valexander7/knowloop"
+
+Issues = "https://github.com/Valexander7/knowloop/issues"
+Changelog = "https://github.com/Valexander7/knowloop/releases"
 
 [tool.setuptools.packages.find]
 where = ["src"]

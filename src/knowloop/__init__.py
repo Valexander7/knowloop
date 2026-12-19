@@ -1,3 +1,3 @@
-"""knowloop: self-improving plain-Markdown memory loop for AI coding agents."""
+"""knowloop: local Markdown memory for AI agents."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

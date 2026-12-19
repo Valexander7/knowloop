@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import os
-import secrets
-import shutil
+import json
 import sys
-from pathlib import Path
-from typing import List, Optional, Sequence
+import tempfile
+from collections.abc import Sequence
+from dataclasses import asdict
 
 from . import __version__
 from .brief import build_brief
@@ -19,7 +18,7 @@ from .detector import (
     format_notice,
     pending_repeats,
 )
-from .init_cmd import AGENT_SNIPPET, run_init
+from .init_cmd import AGENT_SNIPPET, instruction_path, run_init
 from .store import (
     StoreConfig,
     StoreError,
@@ -33,38 +32,29 @@ from .store import (
     today_str,
     update_row_by_id,
 )
+from .writes import Edits, snapshot, writer_lock
 
 
-def _append_rule_to_file(target_path: Path, rule_text: str, rule_id: str, dry_run: bool = False) -> str:
-    existed = target_path.exists()
-    bullet = f"- {rule_text.strip()} ({rule_id})\n"
-    if dry_run:
-        return f"[dry-run] Would append rule to {target_path}"
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    backup: Optional[Path] = None
-    if existed:
-        token = f"{os.getpid()}.{secrets.token_hex(4)}"
-        backup = target_path.with_name(f"{target_path.name}.bak.knowloop.{token}")
-        shutil.copy2(target_path, backup)
-    try:
-        current = target_path.read_text(encoding="utf-8") if existed else ""
-        if bullet.strip() in current:
-            if backup and backup.exists():
-                backup.unlink()
-            return f"Rule already present in {target_path}"
-        sep = "\n" if current and not current.endswith("\n") else ""
-        updated = current + sep + bullet
-        target_path.write_text(updated, encoding="utf-8")
-        if target_path.read_text(encoding="utf-8") != updated:
-            raise StoreError(f"Readback mismatch appending rule to {target_path}")
-        if backup and backup.exists():
-            backup.unlink()
-        return f"Appended rule to {target_path}"
-    except Exception:
-        if backup and backup.exists():
-            shutil.copy2(backup, target_path)
-            backup.unlink()
-        raise
+def cmd_demo():
+    """Replay the real CLI against disposable data, even with a broken user config."""
+    with tempfile.TemporaryDirectory(prefix="knowloop-demo-") as home:
+        print("Knowloop demo | temporary notes only")
+        miss = ["miss", "--tag", "skipped-tests", "--correction", "Run pytest before reporting a fix"]
+        for label, command in [
+            ("First correction", [*miss, "--what", "Skipped pytest on the parser"]),
+            ("Same problem elsewhere", [*miss, "--what", "Skipped pytest on the API"]),
+            ("You approve a rule", ["promote", "M-20260101-01"]),
+            ("Next task", ["brief", "pytest"]),
+            ("Another slip", [*miss, "--what", "Skipped pytest on the CLI"]),
+        ]:
+            print(f"\n{label}")
+            if command[0] != "brief":
+                command += ["--date", "2026-01-01"]
+            result = main(["--home", home, *command])
+            if result:
+                return result
+    print("\nDemo removed. Run knowloop init to start your own store.")
+    return 0
 
 
 def cmd_init(cfg: StoreConfig, args: argparse.Namespace) -> int:
@@ -82,8 +72,14 @@ def cmd_init(cfg: StoreConfig, args: argparse.Namespace) -> int:
 def cmd_add(cfg: StoreConfig, args: argparse.Namespace) -> int:
     date = today_str(args.date)
     existing = read_rows(cfg, "decisions")
+    if args.replaces and not any(r[0] == args.replaces and r[6] == "current" for r in existing):
+        raise StoreError(f"No current decision {args.replaces}")
     for row in existing:
-        if row[6] == "current" and row[3].lower() == args.q.strip().lower() and row[4].lower() == args.a.strip().lower():
+        if (
+            row[6] == "current"
+            and row[3].lower() == args.q.strip().lower()
+            and row[4].lower() == args.a.strip().lower()
+        ):
             print(f"Already saved: {row[0]}")
             return 0
 
@@ -113,6 +109,7 @@ def cmd_miss(cfg: StoreConfig, args: argparse.Namespace) -> int:
     date = today_str(args.date)
     tag = normalize_tag(args.tag)
     area = args.area or "general"
+    read_rows(cfg, "promoted")  # Validate before writing a miss that needs a regression check.
     new_id = next_id(cfg, "misses", date)
     row = [new_id, date, tag, area, args.what, args.correction, "-", "open"]
 
@@ -172,7 +169,12 @@ def cmd_candidate(cfg: StoreConfig, args: argparse.Namespace) -> int:
 
 
 def cmd_brief(cfg: StoreConfig, args: argparse.Namespace) -> int:
+    if args.limit is not None and args.limit < 1:
+        raise StoreError("--limit must be positive")
     lines = build_brief(cfg, args.request, limit=args.limit)
+    if args.json:
+        print(json.dumps({"lines": lines}))
+        return 0
     if not lines:
         print("No matching decisions, rules, or open misses.")
         return 0
@@ -181,8 +183,11 @@ def cmd_brief(cfg: StoreConfig, args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_repeats(cfg: StoreConfig, _args: argparse.Namespace) -> int:
+def cmd_repeats(cfg: StoreConfig, args: argparse.Namespace) -> int:
     notices = pending_repeats(cfg)
+    if args.json:
+        print(json.dumps({"notices": [asdict(item) for item in notices]}))
+        return 0
     if not notices:
         print("No repeats or regressions waiting for review.")
         return 0
@@ -202,7 +207,13 @@ def cmd_promote(cfg: StoreConfig, args: argparse.Namespace) -> int:
         match = next((r for r in rows if r[0] == source_id), None)
         if not match:
             raise StoreError(f"Candidate {source_id} not found")
+        if match[-1].startswith(("promoted:", "fixed:")) or match[-1] == "dropped":
+            raise StoreError(f"{source_id} is already closed")
         tag = normalize_tag(args.tag) if args.tag else match[2]
+        if not args.target and match[5] not in ("", "-", target_file):
+            if args.append:
+                raise StoreError("Confirm the candidate destination with --target before appending")
+            target_file = match[5]
         rule_text = args.rule or match[4]
         source_ids = [source_id]
         source_kind = "candidates"
@@ -211,6 +222,8 @@ def cmd_promote(cfg: StoreConfig, args: argparse.Namespace) -> int:
         match = next((r for r in rows if r[0] == source_id), None)
         if not match:
             raise StoreError(f"Miss {source_id} not found")
+        if match[-1].startswith(("promoted:", "fixed:")) or match[-1] == "dropped":
+            raise StoreError(f"{source_id} is already closed")
         tag = normalize_tag(args.tag) if args.tag else match[2]
         rule_text = args.rule or match[5]
         # Promote all matching open misses in the same cluster together.
@@ -222,11 +235,15 @@ def cmd_promote(cfg: StoreConfig, args: argparse.Namespace) -> int:
     else:
         raise StoreError(f"Expected a miss ID (M-...) or candidate ID (K-...), got {source_id!r}")
 
+    rule_text = " / ".join(rule_text.strip().splitlines())
     if not rule_text or rule_text == "-":
         raise StoreError("Please pass --rule with the permanent rule wording.")
 
+    edits = Edits()
     promoted_row = [rule_id, date, tag, rule_text, target_file, ",".join(source_ids), "active"]
-    safe_write_store(cfg, "promoted", lambda text: append_row_text(text, promoted_row), dry_run=args.dry_run)
+    safe_write_store(
+        cfg, "promoted", lambda text: append_row_text(text, promoted_row), dry_run=args.dry_run, edits=edits
+    )
 
     if source_kind == "candidates":
         safe_write_store(
@@ -239,8 +256,10 @@ def cmd_promote(cfg: StoreConfig, args: argparse.Namespace) -> int:
                 lambda f: [f[0], f[1], f[2], f[3], f[4], target_file, f[6], date, f"promoted:{rule_id}"],
             ),
             dry_run=args.dry_run,
+            edits=edits,
         )
     else:
+
         def mark_misses(text: str) -> str:
             updated = text
             for mid in source_ids:
@@ -252,25 +271,44 @@ def cmd_promote(cfg: StoreConfig, args: argparse.Namespace) -> int:
                 )
             return updated
 
-        safe_write_store(cfg, "misses", mark_misses, dry_run=args.dry_run)
-
-    prefix = "[dry-run] Would promote" if args.dry_run else "Promoted"
-    print(f"{prefix}: {rule_id} from {', '.join(source_ids)} -> {target_file}")
+        safe_write_store(cfg, "misses", mark_misses, dry_run=args.dry_run, edits=edits)
 
     if args.append:
-        msg = _append_rule_to_file(Path(target_file).expanduser(), rule_text, rule_id, dry_run=args.dry_run)
-        print(msg)
+        target = instruction_path(cfg, target_file)
+        original = snapshot(target)
+        current = (original or b"").decode("utf-8")
+        newline = "\r\n" if "\r\n" in current else "\n"
+        sep = newline if current and not current.endswith("\n") else ""
+        edits.add(target, original, current + sep + f"- {rule_text} ({rule_id})" + newline)
+    if not args.dry_run:
+        edits.commit()
+
+    prefix = "[dry-run] Would promote" if args.dry_run else "Promoted"
+    print(f"{prefix}: {rule_id} from {', '.join(source_ids)}")
+    if args.dry_run:
+        print(f"Rule: {rule_text}")
+    if args.append:
+        action = "[dry-run] Would append to" if args.dry_run else "Appended to"
+        print(f"{action} {target}")
     return 0
 
 
 def cmd_drop(cfg: StoreConfig, args: argparse.Namespace) -> int:
     row_id = args.id.strip()
+    if row_id.startswith(("K-", "M-")):
+        kind = "candidates" if row_id.startswith("K-") else "misses"
+        for row in read_rows(cfg, kind):
+            if row[0] == row_id and row[-1].startswith(("promoted:", "fixed:")):
+                raise StoreError(f"{row_id} is already closed")
     if row_id.startswith("K-"):
         safe_write_store(
             cfg,
             "candidates",
             lambda text: update_row_by_id(
-                text, "candidates", row_id, lambda f: [f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], "dropped"]
+                text,
+                "candidates",
+                row_id,
+                lambda f: [f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], "dropped"],
             ),
             dry_run=args.dry_run,
         )
@@ -295,11 +333,17 @@ def cmd_snooze(cfg: StoreConfig, args: argparse.Namespace) -> int:
     row_id = args.id.strip()
     if not row_id.startswith("K-"):
         raise StoreError(f"Snooze expects a candidate ID (K-...), got {row_id!r}")
+    for row in read_rows(cfg, "candidates"):
+        if row[0] == row_id and row[-1] != "ready":
+            raise StoreError(f"{row_id} is not ready for review")
     safe_write_store(
         cfg,
         "candidates",
         lambda text: update_row_by_id(
-            text, "candidates", row_id, lambda f: [f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f"asked:{date}"]
+            text,
+            "candidates",
+            row_id,
+            lambda f: [f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f"asked:{date}"],
         ),
         dry_run=args.dry_run,
     )
@@ -336,16 +380,22 @@ def cmd_status(cfg: StoreConfig, _args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="knowloop",
-        description="Self-improving plain-Markdown memory and repeat-detection loop for AI coding agents.",
+        description="Local Markdown memory for AI agents. Spot repeated corrections and review rules.",
     )
     parser.add_argument("--version", action="version", version=f"knowloop {__version__}")
     parser.add_argument("--home", help="Override store directory (default: ~/.knowloop or $KNOWLOOP_HOME)")
 
     sub = parser.add_subparsers(dest="command", required=True)
 
+    sub.add_parser("demo", help="Try the full loop in a temporary store")
+
     p_init = sub.add_parser("init", help="Initialize ~/.knowloop and print or install the agent snippet")
-    p_init.add_argument("--write-snippet", metavar="PATH", help="Add/update the knowloop block in AGENTS.md or CLAUDE.md")
-    p_init.add_argument("--print-snippet", action="store_true", help="Also print the snippet even with --write-snippet")
+    p_init.add_argument(
+        "--write-snippet", metavar="PATH", help="Add/update the knowloop block in AGENTS.md or CLAUDE.md"
+    )
+    p_init.add_argument(
+        "--print-snippet", action="store_true", help="Also print the snippet even with --write-snippet"
+    )
     p_init.add_argument("--dry-run", action="store_true")
     p_init.set_defaults(func=cmd_init)
 
@@ -354,8 +404,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--a", required=True, help="User's answer or preference")
     p_add.add_argument("--topic", required=True, help="Short comma-separated topics")
     p_add.add_argument("--owner", help="Optional owning file pointer")
-    p_add.add_argument("--replaces", help="Prior decision ID replaced by this one")
-    p_add.add_argument("--once", action="store_true", help="Log as a one-time choice excluded from brief")
+    replacement = p_add.add_mutually_exclusive_group()
+    replacement.add_argument("--replaces", help="Prior decision ID replaced by this one")
+    replacement.add_argument(
+        "--once", action="store_true", help="Log as a one-time choice excluded from brief"
+    )
     p_add.add_argument("--date", help="Override YYYY-MM-DD date")
     p_add.add_argument("--dry-run", action="store_true")
     p_add.set_defaults(func=cmd_add)
@@ -381,9 +434,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_brief = sub.add_parser("brief", help="Fetch compact matching rules, decisions, and open misses")
     p_brief.add_argument("request", help="Current task or topic description")
     p_brief.add_argument("--limit", type=int, help="Max lines to return")
+    p_brief.add_argument("--json", action="store_true", help="Return a JSON object with a lines array")
     p_brief.set_defaults(func=cmd_brief)
 
     p_rep = sub.add_parser("repeats", help="List pending repeat clusters, ready candidates, and regressions")
+    p_rep.add_argument("--json", action="store_true", help="Return a JSON object with a notices array")
     p_rep.set_defaults(func=cmd_repeats)
 
     p_prom = sub.add_parser("promote", help="Promote a repeated miss or candidate into an active rule")
@@ -416,13 +471,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "demo":
+            return cmd_demo()
         cfg = load_config(args.home)
+        if hasattr(args, "dry_run") and not args.dry_run:
+            with writer_lock(cfg.home):
+                return args.func(cfg, args)
         return args.func(cfg, args)
-    except StoreError as exc:
+    except (StoreError, OSError, UnicodeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

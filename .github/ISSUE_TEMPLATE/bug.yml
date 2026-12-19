@@ -1,0 +1,27 @@
+name: Bug or matching problem
+description: Report a missed repeat, false alert, or other reproducible problem.
+body:
+  - type: markdown
+    attributes:
+      value: Please use invented examples. Leave out real memory files, personal paths and secrets.
+  - type: input
+    id: environment
+    attributes:
+      label: Knowloop version, operating system and Python version
+      placeholder: "0.2.0, Linux, Python 3.13"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you run in a fresh store?
+      description: Include the language and two sample corrections for matching problems.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What happened and what did you expect?
+    validations:
+      required: true

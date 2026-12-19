@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import List, Tuple
-
 from .detector import pending_repeats, tokens
 from .store import StoreConfig, read_rows
 
@@ -12,7 +10,16 @@ def _score(query_tokens: set[str], text: str, recency_idx: int, total: int) -> f
     item_tokens = tokens(text)
     if not query_tokens or not item_tokens:
         return 0.0
-    overlap = len(query_tokens & item_tokens)
+    matched = query_tokens & item_tokens
+    # Han and kana queries often have no spaces around the topic.
+    for term in query_tokens - matched:
+        if (
+            len(term) >= 2
+            and any(term in word for word in item_tokens)
+            and all("\u3040" <= ch <= "\u30ff" or "\u3400" <= ch <= "\u9fff" for ch in term)
+        ):
+            matched.add(term)
+    overlap = len(matched)
     if overlap == 0:
         return 0.0
     coverage = overlap / len(query_tokens)
@@ -20,11 +27,11 @@ def _score(query_tokens: set[str], text: str, recency_idx: int, total: int) -> f
     return overlap + coverage + recency_bonus
 
 
-def build_brief(cfg: StoreConfig, request: str, limit: int | None = None) -> List[str]:
+def build_brief(cfg: StoreConfig, request: str, limit: int | None = None) -> list[str]:
     """Return at most `limit` compact lines relevant to `request`."""
     cap = limit or cfg.brief_limit
     q_tokens = tokens(request)
-    scored: List[Tuple[float, str]] = []
+    scored: list[tuple[float, str]] = []
 
     # Active promoted rules (highest priority boost).
     promoted = [r for r in read_rows(cfg, "promoted") if r[6] == "active"]

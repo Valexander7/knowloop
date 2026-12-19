@@ -1,4 +1,4 @@
-"""Plain-Markdown row storage, config resolution, and safe backup-and-verify writes."""
+"""Plain-Markdown row storage, config resolution, and validated writes."""
 
 from __future__ import annotations
 
@@ -6,37 +6,39 @@ import datetime as dt
 import json
 import os
 import re
-import secrets
-import shutil
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable
+
+from .words import words
+from .writes import Edits, StoreError, snapshot
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-TAG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
-ID_PATTERNS: Dict[str, re.Pattern[str]] = {
+
+ID_PATTERNS: dict[str, re.Pattern[str]] = {
     "decisions": re.compile(r"^D-\d{8}-\d{2,}$"),
     "misses": re.compile(r"^M-\d{8}-\d{2,}$"),
     "candidates": re.compile(r"^K-\d{8}-\d{2,}$"),
     "promoted": re.compile(r"^R-\d{8}-\d{2,}$"),
 }
 
-PREFIXES: Dict[str, str] = {
+PREFIXES: dict[str, str] = {
     "decisions": "D",
     "misses": "M",
     "candidates": "K",
     "promoted": "R",
 }
 
-WIDTHS: Dict[str, int] = {
-    "decisions": 7,   # id | date | topics | question | answer | owner | state
-    "misses": 8,      # id | date | tag | area | what_went_wrong | user_correction | rule_ref | state
+WIDTHS: dict[str, int] = {
+    "decisions": 7,  # id | date | topics | question | answer | owner | state
+    "misses": 8,  # id | date | tag | area | what_went_wrong | user_correction | rule_ref | state
     "candidates": 9,  # id | date | tag | pattern | proposed_rule | target_owner | seen_count | last_seen | state
-    "promoted": 7,    # id | date | tag | rule | target_file | source_ids | state
+    "promoted": 7,  # id | date | tag | rule | target_file | source_ids | state
 }
 
-HEADERS: Dict[str, List[str]] = {
+HEADERS: dict[str, list[str]] = {
     "decisions": [
         "# Decisions",
         "Durable user preferences and decisions. Write with `knowloop add`; read with `knowloop brief`.",
@@ -59,7 +61,7 @@ HEADERS: Dict[str, List[str]] = {
     ],
 }
 
-DEFAULT_FILES: Dict[str, str] = {
+DEFAULT_FILES: dict[str, str] = {
     "decisions": "decisions.md",
     "misses": "misses.md",
     "candidates": "candidates.md",
@@ -75,10 +77,6 @@ DEFAULT_CONFIG = {
 }
 
 
-class StoreError(Exception):
-    """Raised when store validation or write verification fails."""
-
-
 @dataclass
 class StoreConfig:
     home: Path
@@ -86,18 +84,18 @@ class StoreConfig:
     candidate_threshold: int
     brief_limit: int
     default_rules_file: str
-    files: Dict[str, Path]
+    files: dict[str, Path]
 
     def path_for(self, kind: str) -> Path:
         return self.files[kind]
 
 
-def resolve_home(home: Optional[str] = None) -> Path:
+def resolve_home(home: str | None = None) -> Path:
     raw = home or os.environ.get("KNOWLOOP_HOME") or "~/.knowloop"
     return Path(raw).expanduser().resolve()
 
 
-def load_config(home: Optional[str] = None) -> StoreConfig:
+def load_config(home: str | None = None) -> StoreConfig:
     root = resolve_home(home)
     cfg_path = root / "config.json"
     data = dict(DEFAULT_CONFIG)
@@ -107,39 +105,55 @@ def load_config(home: Optional[str] = None) -> StoreConfig:
             loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise StoreError(f"Invalid config JSON in {cfg_path}: {exc}") from exc
-        if isinstance(loaded, dict):
-            for key in ("miss_threshold", "candidate_threshold", "brief_limit", "default_rules_file"):
-                if key in loaded:
-                    data[key] = loaded[key]
-            if isinstance(loaded.get("files"), dict):
-                file_map.update(loaded["files"])
+        if not isinstance(loaded, dict) or not isinstance(loaded.get("files", {}), dict):
+            raise StoreError("config.json and its files section must be objects")
+        for key in ("miss_threshold", "candidate_threshold", "brief_limit", "default_rules_file"):
+            if key in loaded:
+                data[key] = loaded[key]
+        file_map.update(loaded.get("files", {}))
 
-    resolved_files: Dict[str, Path] = {}
+    for key, minimum in (("miss_threshold", 2), ("candidate_threshold", 2), ("brief_limit", 1)):
+        if isinstance(data[key], str) and data[key].isdecimal() and len(data[key]) < 10:
+            data[key] = int(data[key])
+        if type(data[key]) is not int or data[key] < minimum:
+            raise StoreError(f"{key} must be an integer of at least {minimum}")
+    if not isinstance(data["default_rules_file"], str):
+        raise StoreError("default_rules_file must be a path string")
+    resolved_files: dict[str, Path] = {}
     for kind, rel_or_abs in file_map.items():
+        if kind not in DEFAULT_FILES or not isinstance(rel_or_abs, str) or not rel_or_abs.strip():
+            raise StoreError(f"Invalid store path for {kind}")
         p = Path(rel_or_abs).expanduser()
-        resolved_files[kind] = p if p.is_absolute() else (root / p)
+        path = (root / p).resolve()
+        if path in (*resolved_files.values(), cfg_path.resolve(), root / ".knowloop.lock"):
+            raise StoreError(f"Conflicting store paths: {path}")
+        resolved_files[kind] = path
 
     return StoreConfig(
         home=root,
-        miss_threshold=max(2, int(data["miss_threshold"])),
-        candidate_threshold=max(2, int(data["candidate_threshold"])),
-        brief_limit=max(4, int(data["brief_limit"])),
+        miss_threshold=data["miss_threshold"],
+        candidate_threshold=data["candidate_threshold"],
+        brief_limit=data["brief_limit"],
         default_rules_file=str(data.get("default_rules_file") or ""),
         files=resolved_files,
     )
 
 
-def today_str(date: Optional[str] = None) -> str:
+def today_str(date: str | None = None) -> str:
     if date is None:
         return dt.date.today().isoformat()
     if not DATE_RE.match(date):
         raise StoreError(f"Date must be YYYY-MM-DD, got {date!r}")
+    try:
+        dt.date.fromisoformat(date)
+    except ValueError as exc:
+        raise StoreError(f"Invalid calendar date: {date}") from exc
     return date
 
 
 def normalize_tag(tag: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9]+", "-", (tag or "").strip().lower()).strip("-")
-    if not cleaned or not TAG_RE.match(cleaned):
+    cleaned = "-".join(words(tag))
+    if not cleaned:
         raise StoreError(f"Tag must contain letters or digits, got {tag!r}")
     return cleaned
 
@@ -151,7 +165,7 @@ def esc(text: str) -> str:
 
 
 def unesc(text: str) -> str:
-    out: List[str] = []
+    out: list[str] = []
     i = 0
     while i < len(text):
         if text[i] == "\\" and i + 1 < len(text):
@@ -163,12 +177,12 @@ def unesc(text: str) -> str:
     return "".join(out)
 
 
-def split_row(line: str) -> Optional[List[str]]:
+def split_row(line: str) -> list[str] | None:
     if not line.startswith("- "):
         return None
     body = line[2:]
-    fields: List[str] = []
-    cur: List[str] = []
+    fields: list[str] = []
+    cur: list[str] = []
     i = 0
     while i < len(body):
         ch = body[i]
@@ -194,7 +208,7 @@ def header_text(kind: str) -> str:
     return "\n".join(HEADERS[kind]) + "\n\n"
 
 
-def validate_row(kind: str, fields: Optional[List[str]]) -> Optional[str]:
+def validate_row(kind: str, fields: list[str] | None) -> str | None:
     if fields is None:
         return "not a row (rows start with '- ')"
     expected = WIDTHS[kind]
@@ -202,40 +216,48 @@ def validate_row(kind: str, fields: Optional[List[str]]) -> Optional[str]:
         return f"expected {expected} fields, got {len(fields)}"
     if not ID_PATTERNS[kind].match(fields[0]):
         return f"bad id {fields[0]!r}"
-    if not DATE_RE.match(fields[1]):
+    try:
+        today_str(fields[1])
+    except StoreError:
         return f"bad date {fields[1]!r}"
     if kind == "decisions":
         state = fields[6]
         if state not in ("current", "once") and not re.match(r"^replaced by D-\d{8}-\d{2,}$", state):
             return f"bad decision state {state!r}"
     elif kind == "misses":
-        if not TAG_RE.match(fields[2]):
+        if not fields[2] or fields[2] != "-".join(words(fields[2])):
             return f"bad tag {fields[2]!r}"
         state = fields[7]
         if state not in ("open", "dropped") and not state.startswith(("promoted:", "fixed:")):
             return f"bad miss state {state!r}"
     elif kind == "candidates":
-        if not TAG_RE.match(fields[2]):
+        if not fields[2] or fields[2] != "-".join(words(fields[2])):
             return f"bad tag {fields[2]!r}"
-        if not fields[6].isdigit() or int(fields[6]) < 1:
+        if not fields[6].isdecimal() or len(fields[6]) > 12 or int(fields[6]) < 1:
             return f"bad seen_count {fields[6]!r}"
-        if not DATE_RE.match(fields[7]):
+        try:
+            today_str(fields[7])
+        except StoreError:
             return f"bad last_seen date {fields[7]!r}"
         state = fields[8]
         if state not in ("watching", "ready", "dropped") and not state.startswith(("asked:", "promoted:")):
             return f"bad candidate state {state!r}"
     elif kind == "promoted":
-        if not TAG_RE.match(fields[2]):
+        if not fields[2] or fields[2] != "-".join(words(fields[2])):
             return f"bad tag {fields[2]!r}"
         if fields[6] not in ("active", "retired"):
             return f"bad promoted state {fields[6]!r}"
     return None
 
 
-def parse_rows(text: str, kind: str) -> Tuple[List[Tuple[int, List[str]]], List[Tuple[int, str]]]:
-    rows: List[Tuple[int, List[str]]] = []
-    bad: List[Tuple[int, str]] = []
-    for line_no, line in enumerate(text.splitlines(), 1):
+def parse_rows(text: str, kind: str) -> tuple[list[tuple[int, list[str]]], list[tuple[int, str]]]:
+    rows: list[tuple[int, list[str]]] = []
+    bad: list[tuple[int, str]] = []
+    lines = text.splitlines()
+    if lines[:3] != HEADERS[kind]:
+        return [], [(1, f"expected Knowloop {kind} header")]
+    ids = set()
+    for line_no, line in enumerate(lines, 1):
         if line_no <= 3 or not line.strip():
             continue
         fields = split_row(line)
@@ -243,11 +265,14 @@ def parse_rows(text: str, kind: str) -> Tuple[List[Tuple[int, List[str]]], List[
         if problem:
             bad.append((line_no, problem))
         elif fields is not None:
+            if fields[0] in ids:
+                bad.append((line_no, f"duplicate id {fields[0]}"))
+            ids.add(fields[0])
             rows.append((line_no, fields))
     return rows, bad
 
 
-def read_rows(cfg: StoreConfig, kind: str) -> List[List[str]]:
+def read_rows(cfg: StoreConfig, kind: str) -> list[list[str]]:
     path = cfg.path_for(kind)
     if not path.exists():
         return []
@@ -273,46 +298,22 @@ def safe_write_store(
     kind: str,
     transform: Callable[[str], str],
     dry_run: bool = False,
-) -> Tuple[str, str]:
-    """Safely update a store file with backup, re-read, and post-write verification."""
+    edits: Edits | None = None,
+) -> tuple[str, str]:
+    """Validate a change and commit it alone or stage it for a larger edit."""
     path = cfg.path_for(kind)
-    existed = path.exists()
-    before = path.read_text(encoding="utf-8") if existed else header_text(kind)
+    original = snapshot(path)
+    before = original.decode("utf-8") if original is not None else header_text(kind)
     after = transform(before)
-
-    # Validate transformed output before touching disk.
-    _, bad_preview = parse_rows(after, kind)
-    if bad_preview:
-        raise StoreError(f"Refusing to write invalid rows to {path}: {bad_preview[0]}")
-
-    if dry_run or after == before:
-        return before, after
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    backup: Optional[Path] = None
-    if existed:
-        token = f"{os.getpid()}.{secrets.token_hex(4)}"
-        backup = path.with_name(f"{path.name}.bak.knowloop.{token}")
-        shutil.copy2(path, backup)
-
-    try:
-        current = path.read_text(encoding="utf-8") if existed else header_text(kind)
-        final_text = transform(current)
-        path.write_text(final_text, encoding="utf-8")
-        readback = path.read_text(encoding="utf-8")
-        if readback != final_text:
-            raise StoreError(f"Readback mismatch after writing {path}")
-        _, bad = parse_rows(readback, kind)
-        if bad:
-            raise StoreError(f"Post-write parse error in {path}: {bad[0]}")
-        if backup and backup.exists():
-            backup.unlink()
-        return current, final_text
-    except Exception:
-        if backup and backup.exists():
-            shutil.copy2(backup, path)
-            backup.unlink()
-        raise
+    _, bad = parse_rows(after, kind)
+    if bad:
+        raise StoreError(f"Refusing to write invalid rows to {path}: {bad[0]}")
+    if not dry_run and after != before:
+        batch = edits if edits is not None else Edits()
+        batch.add(path, original, after)
+        if edits is None:
+            batch.commit()
+    return before, after
 
 
 def append_row_text(text: str, fields: Sequence[str]) -> str:
@@ -321,10 +322,10 @@ def append_row_text(text: str, fields: Sequence[str]) -> str:
     return text + fmt_row(fields) + "\n"
 
 
-def update_row_by_id(text: str, kind: str, row_id: str, updater: Callable[[List[str]], List[str]]) -> str:
+def update_row_by_id(text: str, kind: str, row_id: str, updater: Callable[[list[str]], list[str]]) -> str:
     lines = text.splitlines()
     found = False
-    out: List[str] = []
+    out: list[str] = []
     for idx, line in enumerate(lines, 1):
         if idx > 3 and line.strip():
             fields = split_row(line)
@@ -339,8 +340,8 @@ def update_row_by_id(text: str, kind: str, row_id: str, updater: Callable[[List[
     return "\n".join(out) + "\n"
 
 
-def check_store(cfg: StoreConfig) -> List[str]:
-    problems: List[str] = []
+def check_store(cfg: StoreConfig) -> list[str]:
+    problems: list[str] = []
     for kind in ("decisions", "misses", "candidates", "promoted"):
         path = cfg.path_for(kind)
         if not path.exists():
@@ -351,8 +352,6 @@ def check_store(cfg: StoreConfig) -> List[str]:
         seen_ids = set()
         for line_no, fields in rows:
             rid = fields[0]
-            if rid in seen_ids:
-                problems.append(f"{path.name}:{line_no}: duplicate id {rid}")
             seen_ids.add(rid)
         if kind == "decisions":
             for line_no, fields in rows:
